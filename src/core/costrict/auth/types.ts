@@ -27,6 +27,25 @@ export interface CostrictAuthTokens {
 	refresh_token: string
 	/** Local state marker */
 	state: string
+	/** Authentication protocol used to obtain this credential set. */
+	protocol?: "legacy-oidc" | "login-service"
+	/** New LoginService device-session metadata. */
+	subject_id?: string
+	device_session_id?: string
+	cookie_expires_at?: string
+	refresh_expires_at?: string
+	refresh_generation?: number
+}
+
+export interface DeviceLoginTransaction {
+	transaction_id: string
+	mode: "browser"
+	status: string
+	login_url: string
+	claim_secret: string
+	result_url: string
+	expires_at: string
+	poll_interval_seconds: number
 }
 
 /**

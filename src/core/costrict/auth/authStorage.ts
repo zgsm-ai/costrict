@@ -1,9 +1,9 @@
 import { jwtDecode } from "jwt-decode"
 import type { CostrictAuthTokens, CostrictLoginState } from "./types"
+import type { DeviceLoginCredentials } from "./loginServiceApi"
 import type { ClineProvider } from "../../webview/ClineProvider"
 import { sendCostrictTokens } from "./ipc/client"
 import { getClientId } from "../../../utils/getClientId"
-import { writeCostrictRuntimeAuth } from "../runtime-config"
 
 export class CostrictAuthStorage {
 	private static clineProvider?: ClineProvider
@@ -40,11 +40,20 @@ export class CostrictAuthStorage {
 		const { exp, iat } = jwtDecode(tokens.access_token) as any
 		const costrictApiKeyUpdatedAt = new Date(iat * 1000).toLocaleString()
 		const costrictApiKeyExpiredAt = new Date(exp * 1000).toLocaleString()
+		const isLoginService = tokens.protocol === "login-service"
 		const config = {
 			...state.apiConfiguration,
-			costrictRefreshToken: tokens.refresh_token,
-			costrictAccessToken: tokens.access_token,
-			costrictState: tokens.state,
+			// LoginService secrets are kept in SecretStorage. Do not duplicate
+			// them into provider profile JSON, which is exportable configuration.
+			costrictAuthProtocol: isLoginService ? undefined : (tokens.protocol ?? "legacy-oidc"),
+			costrictRefreshToken: isLoginService ? undefined : tokens.refresh_token,
+			costrictAccessToken: isLoginService ? undefined : tokens.access_token,
+			costrictState: isLoginService ? undefined : tokens.state,
+			costrictDeviceSessionId: isLoginService ? undefined : tokens.device_session_id,
+			costrictSubjectId: isLoginService ? undefined : tokens.subject_id,
+			costrictRefreshGeneration: tokens.refresh_generation,
+			costrictCookieExpiresAt: isLoginService ? undefined : tokens.cookie_expires_at,
+			costrictRefreshExpiresAt: isLoginService ? undefined : tokens.refresh_expires_at,
 			costrictApiKeyUpdatedAt,
 			costrictApiKeyExpiredAt,
 		}
@@ -54,19 +63,35 @@ export class CostrictAuthStorage {
 				return apiProvider === "costrict" && name !== state.currentApiConfigName
 			},
 		)
-		CostrictAuthStorage.clineProvider.setValue("costrictRefreshToken", tokens.refresh_token)
-		CostrictAuthStorage.clineProvider.setValue("costrictAccessToken", tokens.access_token)
-		CostrictAuthStorage.clineProvider.setValue("costrictState", tokens.state)
-		CostrictAuthStorage.clineProvider.setValue("costrictApiKeyUpdatedAt", costrictApiKeyUpdatedAt)
-		CostrictAuthStorage.clineProvider.setValue("costrictApiKeyExpiredAt", costrictApiKeyExpiredAt)
+		await Promise.all([
+			CostrictAuthStorage.clineProvider.setValue("costrictRefreshToken", tokens.refresh_token),
+			CostrictAuthStorage.clineProvider.setValue("costrictAccessToken", tokens.access_token),
+			CostrictAuthStorage.clineProvider.setValue("costrictState", tokens.state),
+			CostrictAuthStorage.clineProvider.setValue("costrictAuthProtocol", tokens.protocol ?? "legacy-oidc"),
+			CostrictAuthStorage.clineProvider.setValue("costrictDeviceSessionId", tokens.device_session_id),
+			CostrictAuthStorage.clineProvider.setValue("costrictSubjectId", tokens.subject_id),
+			CostrictAuthStorage.clineProvider.setValue("costrictCookieExpiresAt", tokens.cookie_expires_at),
+			CostrictAuthStorage.clineProvider.setValue("costrictRefreshExpiresAt", tokens.refresh_expires_at),
+			CostrictAuthStorage.clineProvider.setValue("costrictApiKeyUpdatedAt", costrictApiKeyUpdatedAt),
+			CostrictAuthStorage.clineProvider.setValue("costrictApiKeyExpiredAt", costrictApiKeyExpiredAt),
+		])
 		await CostrictAuthStorage.clineProvider.upsertProviderProfile(state.currentApiConfigName, config, false)
 
 		sendCostrictTokens(tokens)
+	}
 
-		void writeCostrictRuntimeAuth(tokens.access_token, tokens.refresh_token).catch((error) => {
-			CostrictAuthStorage.clineProvider?.log(
-				`[CostrictLoginManager] failed to write runtime auth: ${error instanceof Error ? error.message : String(error)}`,
-			)
+	/** Save a LoginService credential set atomically in the secret-backed provider state. */
+	async saveDeviceCredentials(credentials: DeviceLoginCredentials): Promise<void> {
+		await this.saveTokens({
+			access_token: credentials.cs_user_cookie,
+			refresh_token: credentials.refresh_token,
+			state: credentials.device_session_id,
+			protocol: "login-service",
+			subject_id: credentials.subject_id,
+			device_session_id: credentials.device_session_id,
+			cookie_expires_at: credentials.cookie_expires_at,
+			refresh_expires_at: credentials.refresh_expires_at,
+			refresh_generation: credentials.refresh_generation,
 		})
 	}
 
@@ -80,6 +105,16 @@ export class CostrictAuthStorage {
 			access_token: state.apiConfiguration.costrictAccessToken,
 			refresh_token: state.apiConfiguration.costrictRefreshToken,
 			state: state.apiConfiguration.costrictState,
+			protocol:
+				state.apiConfiguration.costrictAuthProtocol === "login-service" ||
+				state.apiConfiguration.costrictAuthProtocol === "legacy-oidc"
+					? state.apiConfiguration.costrictAuthProtocol
+					: undefined,
+			device_session_id: state.apiConfiguration.costrictDeviceSessionId,
+			subject_id: state.apiConfiguration.costrictSubjectId,
+			refresh_generation: state.apiConfiguration.costrictRefreshGeneration,
+			cookie_expires_at: state.apiConfiguration.costrictCookieExpiresAt,
+			refresh_expires_at: state.apiConfiguration.costrictRefreshExpiresAt,
 		} as CostrictAuthTokens
 	}
 
@@ -124,6 +159,12 @@ export class CostrictAuthStorage {
 			costrictRefreshToken: "",
 			costrictAccessToken: "",
 			costrictState: "",
+			costrictAuthProtocol: undefined,
+			costrictDeviceSessionId: undefined,
+			costrictSubjectId: undefined,
+			costrictRefreshGeneration: undefined,
+			costrictCookieExpiresAt: undefined,
+			costrictRefreshExpiresAt: undefined,
 			costrictApiKeyUpdatedAt: "",
 			costrictApiKeyExpiredAt: "",
 		}
@@ -136,6 +177,11 @@ export class CostrictAuthStorage {
 		await CostrictAuthStorage.clineProvider.setValue("costrictAccessToken", undefined)
 		await CostrictAuthStorage.clineProvider.setValue("costrictRefreshToken", undefined)
 		await CostrictAuthStorage.clineProvider.setValue("costrictState", undefined)
+		await CostrictAuthStorage.clineProvider.setValue("costrictAuthProtocol", undefined)
+		await CostrictAuthStorage.clineProvider.setValue("costrictDeviceSessionId", undefined)
+		await CostrictAuthStorage.clineProvider.setValue("costrictSubjectId", undefined)
+		await CostrictAuthStorage.clineProvider.setValue("costrictCookieExpiresAt", undefined)
+		await CostrictAuthStorage.clineProvider.setValue("costrictRefreshExpiresAt", undefined)
 		await CostrictAuthStorage.clineProvider.setValue("costrictApiKeyUpdatedAt", undefined)
 		await CostrictAuthStorage.clineProvider.setValue("costrictApiKeyExpiredAt", undefined)
 		await CostrictAuthStorage.clineProvider.upsertProviderProfile(state.currentApiConfigName, config, false)

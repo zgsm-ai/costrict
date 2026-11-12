@@ -16,7 +16,13 @@ import {
 	printLogo,
 	loadLocalLanguageExtensions,
 } from "./base/common"
-import { CostrictAuthApi, CostrictAuthCommands, CostrictAuthService, CostrictAuthStorage } from "./auth"
+import {
+	CostrictAuthApi,
+	CostrictAuthCommands,
+	CostrictAuthService,
+	CostrictAuthStorage,
+	LoginServiceApi,
+} from "./auth"
 import { initCodeReview, disposeGitCommitListener } from "./code-review"
 import { initTelemetry } from "./telemetry"
 import { initErrorCodeManager } from "./error-code"
@@ -32,14 +38,14 @@ import {
 	startIPCServer,
 	stopIPCServer,
 } from "./auth/ipc"
-import { generateNewSessionClientId, getClientId } from "../../utils/getClientId"
-import { writeCostrictRuntimeAuth } from "./runtime-config"
+import { generateNewSessionClientId } from "../../utils/getClientId"
 import { getPanel } from "../../activate/registerCommands"
 import { t } from "../../i18n"
 import prettyBytes from "pretty-bytes"
 import { isCliPatform, isJetbrainsPlatform } from "../../utils/platform"
 import { updateDefaultDebug } from "../../utils/getDebugState"
 import { COSTRICT_DEFAULT_HEADERS } from "../../shared/headers"
+import type { CostrictAuthTokens } from "./auth/types"
 
 const HISTORY_WARN_SIZE = 1000 * 1000 * 1000 * 3
 
@@ -66,24 +72,13 @@ async function initialize(provider: ClineProvider, logger: ILogger) {
 	// void logger
 	CostrictAuthStorage.setProvider(provider)
 	CostrictAuthApi.setProvider(provider)
+	LoginServiceApi.setProvider(provider)
 	CostrictAuthService.setProvider(provider)
 	CostrictAuthCommands.setProvider(provider)
 
 	printLogo()
 	initLangSetting()
 	loadLocalLanguageExtensions()
-}
-
-/**
- * Publish the login tokens to ~/.costrict/share/auth.json so external tools
- * (e.g. the csc CLI) that share the credential file stay logged in.
- */
-const publishRuntimeAuth = (tokens: { access_token: string; refresh_token: string }, provider: ClineProvider) => {
-	void writeCostrictRuntimeAuth(tokens.access_token, tokens.refresh_token).catch((error) => {
-		provider.log(
-			`Failed to write runtime auth on startup: ${error instanceof Error ? error.message : String(error)}`,
-		)
-	})
 }
 
 /**
@@ -107,7 +102,7 @@ export async function activate(
 	const costrictAuthService = CostrictAuthService.getInstance()
 	context.subscriptions.push(costrictAuthService)
 	context.subscriptions.push(
-		onCostrictTokensUpdate((tokens: { state: string; access_token: string; refresh_token: string }) => {
+		onCostrictTokensUpdate((tokens: CostrictAuthTokens) => {
 			costrictAuthService.saveTokens(tokens)
 			provider.log("Auth tokens refreshed from another window")
 		}),
@@ -138,11 +133,9 @@ export async function activate(
 			if (source === "file") {
 				provider.log("Startup reconciliation: adopted fresher tokens from auth.json")
 				await costrictAuthService.saveTokens(tokens)
-			} else {
-				publishRuntimeAuth(tokens, provider)
 			}
 
-			costrictAuthService.startTokenRefresh(tokens.refresh_token, getClientId(), tokens.state)
+			costrictAuthService.startAutomaticRefresh(tokens)
 			costrictAuthService.updateUserInfo(tokens.access_token)
 		} else {
 			loginTip = () => {

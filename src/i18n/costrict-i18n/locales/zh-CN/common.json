@@ -14,6 +14,7 @@
 			"copy_success": "复制成功"
 		},
 		"error": {
+			"login_service_unavailable": "无法连接到服务器:{{server}}，无法进行登录",
 			"failed_to_get_login_info": "获取登录信息失败，请重新登录以使用代码补全功能。",
 			"login_failed": "登录失败，请重新登录。",
 			"login_expired": "登录已过期，请重新登录。",

@@ -3,6 +3,7 @@ export { CostrictAuthStorage } from "./authStorage"
 
 // Export API module
 export { CostrictAuthApi } from "./authApi"
+export { LoginServiceApi, LoginServiceNetworkError } from "./loginServiceApi"
 
 // Export configuration module
 export { CostrictAuthConfig } from "./authConfig"

@@ -2,6 +2,7 @@ import * as net from "net"
 import * as vscode from "vscode"
 import { getIPCPath } from "./utils"
 import { t } from "../../../../i18n"
+import type { CostrictAuthTokens } from "../types"
 
 let client: net.Socket | null = null
 const ipcPath = getIPCPath()
@@ -148,7 +149,7 @@ export function connectIPC() {
 	}
 }
 
-export function sendCostrictTokens(tokens: { state: string; access_token: string; refresh_token: string }) {
+export function sendCostrictTokens(tokens: CostrictAuthTokens) {
 	if (client && !client.destroyed) {
 		try {
 			const message = JSON.stringify({ type: "costrict-tokens", payload: tokens })
@@ -210,9 +211,7 @@ export function onCloseWindow(callback: (sessionId: string) => void) {
 	}
 }
 
-export function onCostrictTokensUpdate(
-	callback: (tokens: { state: string; access_token: string; refresh_token: string }) => void,
-) {
+export function onCostrictTokensUpdate(callback: (tokens: CostrictAuthTokens) => void) {
 	onTokensUpdateCallbacks.push(callback)
 	return {
 		dispose: () => {

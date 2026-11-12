@@ -97,7 +97,6 @@ import { MarketplaceManager, MarketplaceItemType } from "../../services/marketpl
 import { CostrictAuthConfig, CostrictAuthService, CostrictAuthStorage } from "../costrict/auth"
 import { CodeReviewService } from "../costrict/code-review"
 import { ErrorCodeManager } from "../costrict/error-code"
-import { writeCostrictRuntimeAuth } from "../costrict/runtime-config"
 import { fetchCostrictQuotaInfo, fetchCostrictInviteCode } from "../../api/providers/fetchers/costrict"
 import { initNotificationService } from "../costrict/notification"
 import { initReviewSkills, showSkillsInitNotification } from "../../services/skills/github-skills-init"
@@ -2222,12 +2221,6 @@ export const webviewMessageHandler = async (
 					)
 				}
 				await provider.upsertProviderProfile(message.text, message.apiConfiguration)
-				if (message.apiConfiguration?.costrictAccessToken && message.apiConfiguration?.costrictRefreshToken) {
-					writeCostrictRuntimeAuth(
-						message.apiConfiguration?.costrictAccessToken,
-						message.apiConfiguration?.costrictRefreshToken,
-					)
-				}
 			}
 			break
 		case "renameApiConfiguration":
