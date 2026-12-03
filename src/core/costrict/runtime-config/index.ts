@@ -2,6 +2,7 @@ import fs from "fs"
 import os from "os"
 import path from "path"
 
+import type { CostrictAuthTokens } from "../auth/types"
 import { jwtDecode } from "jwt-decode"
 
 import { CostrictAuthApi } from "../auth/authApi"
@@ -30,7 +31,7 @@ export const readCostrictAccessToken = () => {
 	return JSON.parse(fs.readFileSync(tokenFilePath, "utf8"))
 }
 
-export const writeCostrictRuntimeAuth = async (accessToken: string, refreshToken: string) => {
+export const writeCostrictRuntimeAuth = async (tokens: CostrictAuthTokens) => {
 	const homeDir = os.homedir()
 
 	if (!homeDir) {
@@ -43,15 +44,22 @@ export const writeCostrictRuntimeAuth = async (accessToken: string, refreshToken
 	}
 
 	const tokenFilePath = path.join(tokenDir, "auth.json")
-	const jwt = jwtDecode(accessToken) as any
+	const jwt = jwtDecode(tokens.access_token) as any
 	const { costrictBaseUrl } = await CostrictAuthApi.getInstance().getApiConfiguration()
 	const baseUrl = costrictBaseUrl || CostrictAuthConfig.getInstance().getDefaultApiBaseUrl()
 
 	const config = {
 		id: jwt.id,
 		name: jwt.displayName,
-		access_token: accessToken,
-		refresh_token: refreshToken,
+		access_token: tokens.access_token,
+		refresh_token: tokens.refresh_token,
+		protocol: tokens.protocol ?? "legacy-oidc",
+		state: tokens.state,
+		subject_id: tokens.subject_id,
+		device_session_id: tokens.device_session_id,
+		cookie_expires_at: tokens.cookie_expires_at,
+		refresh_expires_at: tokens.refresh_expires_at,
+		refresh_generation: tokens.refresh_generation,
 		machine_id: getClientId(),
 		base_url: baseUrl,
 	}

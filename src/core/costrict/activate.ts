@@ -127,12 +127,23 @@ export async function activate(
 		const startupAuth = await costrictAuthService.getStartupAuthTokens()
 
 		if (startupAuth) {
-			const { tokens, source } = startupAuth
+			const { tokens, source, baseUrl } = startupAuth
 			provider.log(`Login status detected at plugin startup: valid (${tokens.state})`)
 
 			if (source === "file") {
-				provider.log("Startup reconciliation: adopted fresher tokens from auth.json")
 				await costrictAuthService.saveTokens(tokens)
+				if (baseUrl) {
+					const profile = provider.getValue("currentApiConfigName")
+					if (profile) {
+						await provider.providerSettingsManager.saveMergeConfig(
+							{ costrictBaseUrl: baseUrl },
+							(name) => name === profile,
+						)
+					}
+					await provider.setValue("costrictBaseUrl", baseUrl)
+					await provider.postStateToWebview()
+				}
+				provider.log("Restored login credentials from auth.json")
 			}
 
 			costrictAuthService.startAutomaticRefresh(tokens)

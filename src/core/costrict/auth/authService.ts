@@ -11,12 +11,24 @@ import { CostrictAuthStatus, CostrictAuthTokens, CostrictLoginState, LoginTokenR
 import { generateNewSessionClientId, getClientId } from "../../../utils/getClientId"
 import { sendCostrictLogout } from "./ipc/client"
 import { readCostrictAccessToken } from "../runtime-config"
-import { pickFresher, type CostrictTokenPair } from "../runtime-config/pickFresher"
+import type { CostrictTokenPair } from "../runtime-config/pickFresher"
 import { LoginServiceApi, LoginServiceNetworkError, type DeviceLoginCredentials } from "./loginServiceApi"
 import type { DeviceLoginTransaction } from "./types"
 import { t } from "../../../i18n"
 import { Package } from "../../../shared/package"
 import { writeCostrictRuntimeAuth } from "../runtime-config"
+
+function getRuntimeBaseUrl(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined
+	try {
+		const url = new URL(value.trim())
+		if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash)
+			return undefined
+		return value.trim().replace(/\/+$/, "")
+	} catch {
+		return undefined
+	}
+}
 
 let _loginState = ""
 
@@ -32,6 +44,7 @@ export type CostrictStartupAuthSource = "secret" | "file"
 export interface CostrictStartupAuthTokens {
 	tokens: CostrictAuthTokens
 	source: CostrictStartupAuthSource
+	baseUrl?: string
 }
 
 export class CostrictAuthService {
@@ -130,7 +143,6 @@ export class CostrictAuthService {
 		await vscode.env.openExternal(vscode.Uri.parse(result.data.login_url))
 		const credentials = await this.pollDeviceLogin(result.data)
 		await CostrictAuthStorage.getInstance().saveDeviceCredentials(credentials)
-		await this.writeRuntimeAuthAfterLogin(credentials.cs_user_cookie, credentials.refresh_token)
 		this.deviceLoginTransaction = undefined
 		const tokens: CostrictAuthTokens = {
 			access_token: credentials.cs_user_cookie,
@@ -143,6 +155,7 @@ export class CostrictAuthService {
 			refresh_expires_at: credentials.refresh_expires_at,
 			refresh_generation: credentials.refresh_generation,
 		}
+		await this.writeRuntimeAuthAfterLogin(tokens)
 		this.startDeviceTokenRefresh(tokens)
 		this.onLoginSuccess(tokens)
 		return { state: credentials.device_session_id, machineId: this.getMachineId() }
@@ -287,7 +300,7 @@ export class CostrictAuthService {
 				) {
 					// Login successful, save tokens
 					await CostrictAuthStorage.getInstance().saveTokens(loginState)
-					await this.writeRuntimeAuthAfterLogin(loginState.access_token, loginState.refresh_token)
+					await this.writeRuntimeAuthAfterLogin(loginState)
 					// After successful login, save login status locally
 					await CostrictAuthStorage.getInstance().saveLoginState(loginState)
 					// Stop polling
@@ -324,9 +337,9 @@ export class CostrictAuthService {
 		await pollLoginState()
 	}
 
-	private async writeRuntimeAuthAfterLogin(accessToken: string, refreshToken: string): Promise<void> {
+	private async writeRuntimeAuthAfterLogin(tokens: CostrictAuthTokens): Promise<void> {
 		try {
-			await writeCostrictRuntimeAuth(accessToken, refreshToken)
+			await writeCostrictRuntimeAuth(tokens)
 		} catch (error) {
 			CostrictAuthService.clineProvider?.log(
 				`Failed to write auth.json after successful login: ${error instanceof Error ? error.message : String(error)}`,
@@ -460,7 +473,8 @@ export class CostrictAuthService {
 			}
 			const next = result.data
 			if (
-				next.device_session_id !== current.device_session_id ||
+				!next.device_session_id ||
+				(current.device_session_id !== undefined && next.device_session_id !== current.device_session_id) ||
 				next.subject_id !== current.subject_id ||
 				next.refresh_generation < (current.refresh_generation ?? 0)
 			) {
@@ -474,6 +488,8 @@ export class CostrictAuthService {
 			await CostrictAuthStorage.getInstance().saveDeviceCredentials(credentials)
 			const updated: CostrictAuthTokens = {
 				...current,
+				device_session_id: next.device_session_id,
+				state: next.device_session_id,
 				access_token: next.cs_user_cookie,
 				refresh_token: next.refresh_token,
 				cookie_expires_at: next.cookie_expires_at,
@@ -495,48 +511,72 @@ export class CostrictAuthService {
 		return await CostrictAuthStorage.getInstance().saveTokens(tokens)
 	}
 
-	/**
-	 * Resolve the token pair that should be used during plugin startup.
-	 *
-	 * SecretStorage owns the local `state`; auth.json may own fresher tokens after
-	 * an external CLI/other-window refresh. Returning the final token set
-	 * here keeps activate.ts focused on startup side effects instead of duplicating
-	 * storage reads and freshness checks.
-	 */
+	/** The shared file takes precedence, even if the extension has newer tokens. */
 	async getStartupAuthTokens(): Promise<CostrictStartupAuthTokens | null> {
-		const secretTokens = await this.getStoredTokensForStartup()
+		let file: (Partial<CostrictAuthTokens> & { base_url?: unknown }) | null = null
+		try {
+			file = readCostrictAccessToken()
+		} catch {
+			// Missing, unreadable or incomplete files leave the local session usable.
+		}
+		const local = await this.getStoredTokensForStartup()
 		if (
-			secretTokens?.protocol === "login-service" &&
-			secretTokens.access_token &&
-			secretTokens.refresh_token &&
-			secretTokens.device_session_id &&
-			secretTokens.subject_id
+			typeof file?.access_token === "string" &&
+			file.access_token &&
+			typeof file.refresh_token === "string" &&
+			file.refresh_token
 		) {
-			return { source: "secret", tokens: secretTokens }
-		}
-		const secretPair = this.toValidTokenPair(secretTokens)
-		const filePair = this.readValidFileTokenPair()
-		const winner = pickFresher(secretPair, filePair)
-
-		if (!winner || !secretTokens?.state) {
-			return null
-		}
-
-		if (filePair && winner === filePair) {
-			return {
-				source: "file",
-				tokens: { ...filePair, state: secretTokens.state },
+			const { access_token, refresh_token } = file
+			const baseUrl = getRuntimeBaseUrl(file.base_url)
+			// Older shared files omit the protocol. A legacy RT is a compact JWT;
+			// the device RT is opaque and must never be decoded.
+			const device =
+				file.protocol === "login-service" ||
+				(!file.protocol &&
+					((local?.refresh_token === refresh_token && local.protocol === "login-service") ||
+						refresh_token.split(".").length !== 3))
+			if (device) {
+				const same =
+					local?.protocol === "login-service" && local.refresh_token === refresh_token ? local : undefined
+				try {
+					const { sub, exp } = jwtDecode(access_token)
+					const subject_id = file.subject_id || same?.subject_id || sub
+					const device_session_id = file.device_session_id || same?.device_session_id
+					const cookie_expires_at =
+						file.cookie_expires_at || (exp && new Date(exp * 1000).toISOString()) || same?.cookie_expires_at
+					if (subject_id && cookie_expires_at) {
+						return {
+							source: "file",
+							baseUrl,
+							tokens: {
+								protocol: "login-service",
+								access_token,
+								refresh_token,
+								subject_id,
+								device_session_id,
+								state: device_session_id || "",
+								cookie_expires_at,
+								refresh_expires_at: file.refresh_expires_at ?? same?.refresh_expires_at,
+								refresh_generation: file.refresh_generation ?? same?.refresh_generation,
+							},
+						}
+					}
+				} catch {
+					// An invalid business JWT cannot restore a device session.
+				}
+			} else {
+				const state = file.state || (local?.protocol !== "login-service" && local?.state)
+				if (state && this.isRefreshTokenValid(refresh_token))
+					return { source: "file", baseUrl, tokens: { access_token, refresh_token, state } }
 			}
 		}
-
-		if (!secretPair) {
-			return null
+		if (local?.protocol === "login-service") {
+			return local.access_token && local.refresh_token && local.subject_id && local.device_session_id
+				? { source: "secret", tokens: local }
+				: null
 		}
-
-		return {
-			source: "secret",
-			tokens: { ...secretPair, state: secretTokens.state },
-		}
+		const pair = this.toValidTokenPair(local)
+		return pair && local?.state ? { source: "secret", tokens: { ...pair, state: local.state } } : null
 	}
 
 	/**
@@ -551,14 +591,6 @@ export class CostrictAuthService {
 			return await CostrictAuthStorage.getInstance().getTokens()
 		} catch (error) {
 			console.error("Failed to check login status on startup:", error)
-			return null
-		}
-	}
-
-	private readValidFileTokenPair(): CostrictTokenPair | null {
-		try {
-			return this.toValidTokenPair(readCostrictAccessToken())
-		} catch {
 			return null
 		}
 	}
