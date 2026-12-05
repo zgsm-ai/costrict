@@ -15,10 +15,10 @@ function createCloudRequestOptionsBuilder(): () => Promise<AxiosRequestConfig> {
 	return async () => {
 		try {
 			const auth = CostrictAuthService.getInstance()
-			const apiKey = (await auth.getCurrentAccessToken()) ?? ""
+			const [apiKey, baseURL] = await Promise.all([auth.getCurrentAccessToken(), auth.getActiveBaseUrl()])
 			return buildReviewRequestOptions({
-				apiKey,
-				baseURL: CostrictAuthConfig.getInstance().getDefaultApiBaseUrl(),
+				apiKey: apiKey ?? "",
+				baseURL,
 				language: "en",
 			})
 		} catch {

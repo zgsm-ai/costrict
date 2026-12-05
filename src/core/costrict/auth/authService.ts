@@ -39,6 +39,20 @@ class LoginServiceNotFoundError extends Error {
 	}
 }
 
+class LoginServiceRetryableRefreshError extends Error {
+	constructor(message: string) {
+		super(message)
+		this.name = "LoginServiceRetryableRefreshError"
+	}
+}
+
+class LoginServiceSupersededError extends Error {
+	constructor() {
+		super("LoginService login attempt was superseded or cancelled")
+		this.name = "LoginServiceSupersededError"
+	}
+}
+
 export type CostrictStartupAuthSource = "secret" | "file"
 
 export interface CostrictStartupAuthTokens {
@@ -52,14 +66,24 @@ export class CostrictAuthService {
 	private static hasStatusBarLoginTip = false
 	private static clineProvider: ClineProvider
 
+	private static readonly MIN_WAIT_MS = 1_000
+	private static readonly MAX_POLL_BACKOFF_MS = 30_000
+	private static readonly MAX_INLINE_REFRESH_ATTEMPTS = 3
+	private static readonly BASE_AUTO_REFRESH_RETRY_MS = 30_000
+	private static readonly MAX_AUTO_REFRESH_RETRY_MS = 5 * 60_000
+
 	private loginStateTmp: CostrictLoginState | undefined
 	private waitLoginPollingInterval?: NodeJS.Timeout
 	private tokenRefreshInterval?: NodeJS.Timeout
 	private startLoginTokenPollInterval?: NodeJS.Timeout
 	private disposed = false
 	private userInfo = {} as CostrictUserInfo
-	private deviceLoginTransaction?: DeviceLoginTransaction
-	private deviceRefreshPromise?: Promise<CostrictAuthTokens>
+	private deviceLoginTransaction?: { transaction: DeviceLoginTransaction; baseUrl: string }
+	private deviceLoginAttemptId = 0
+	private deviceLoginAbortController?: AbortController
+	private deviceSessionEpoch = 0
+	private activeDeviceBaseUrl?: string
+	private deviceRefreshInFlight?: { key: string; promise: Promise<CostrictAuthTokens> }
 
 	public static setProvider(clineProvider: ClineProvider): void {
 		CostrictAuthService.clineProvider = clineProvider
@@ -106,6 +130,20 @@ export class CostrictAuthService {
 	}
 
 	/**
+	 * Resolve the active CoStrict API base URL from current provider state.
+	 * Throws if provider state cannot be read so callers do not silently pair
+	 * private-deployment credentials with the default public base URL.
+	 */
+	async getActiveBaseUrl(): Promise<string> {
+		if (CostrictAuthService.clineProvider) {
+			const state = await CostrictAuthService.clineProvider.getState()
+			const configured = state.apiConfiguration.costrictBaseUrl?.trim()
+			return (configured || CostrictAuthConfig.getInstance().getDefaultApiBaseUrl()).replace(/\/+$/, "")
+		}
+		return CostrictAuthConfig.getInstance().getDefaultApiBaseUrl().replace(/\/+$/, "")
+	}
+
+	/**
 	 * Start login process
 	 */
 	async startLogin(): Promise<CostrictLoginState> {
@@ -125,86 +163,205 @@ export class CostrictAuthService {
 		}
 	}
 
+	private isDeviceLoginAttemptActive(attemptId: number): boolean {
+		return !this.disposed && attemptId === this.deviceLoginAttemptId
+	}
+
+	private abortActiveDeviceLoginWait(): void {
+		if (this.deviceLoginAbortController) {
+			this.deviceLoginAbortController.abort()
+			this.deviceLoginAbortController = undefined
+		}
+	}
+
+	private computeBackoffDelayMs(
+		baseSeconds: number,
+		backoffAttempt: number,
+		retryAfterSeconds?: number,
+		maxMs = CostrictAuthService.MAX_POLL_BACKOFF_MS,
+	): number {
+		if (typeof retryAfterSeconds === "number" && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+			return Math.max(CostrictAuthService.MIN_WAIT_MS, retryAfterSeconds * 1000)
+		}
+		const safeBaseMs = Math.max(CostrictAuthService.MIN_WAIT_MS, Math.max(1, baseSeconds) * 1000)
+		const exponent = Math.max(0, backoffAttempt - 1)
+		return Math.min(maxMs, safeBaseMs * 2 ** exponent)
+	}
+
 	private async startLoginServiceLogin(): Promise<CostrictLoginState> {
+		const attemptId = ++this.deviceLoginAttemptId
+		this.abortActiveDeviceLoginWait()
+		const abortController = new AbortController()
+		this.deviceLoginAbortController = abortController
+
 		this.stopWaitLoginPolling()
 		this.stopRefreshToken()
 		this.stopStartLoginTokenPoll()
-		const result = await LoginServiceApi.getInstance().createDeviceLoginTransaction({
-			name: vscode.env.appName || "CoStrict",
-			platform: process.platform,
-			client_version: Package.version,
-		})
+
+		const previousTransaction = this.deviceLoginTransaction
+		this.deviceLoginTransaction = undefined
+		if (previousTransaction) {
+			// Best-effort cancel the superseded in-flight login transaction on its bound deployment.
+			void LoginServiceApi.getInstance()
+				.cancelDeviceLoginTransaction(previousTransaction.transaction, previousTransaction.baseUrl)
+				.catch((error) => {
+					console.error("Failed to cancel previous LoginService transaction:", error)
+				})
+		}
+
+		const baseUrl = await LoginServiceApi.getInstance().resolveBaseUrl()
+		if (!this.isDeviceLoginAttemptActive(attemptId)) {
+			throw new LoginServiceSupersededError()
+		}
+
+		const result = await LoginServiceApi.getInstance().createDeviceLoginTransaction(
+			{
+				name: vscode.env.appName || "CoStrict",
+				platform: process.platform,
+				client_version: Package.version,
+			},
+			baseUrl,
+		)
+		if (!this.isDeviceLoginAttemptActive(attemptId)) {
+			if (result.success && result.data) {
+				void LoginServiceApi.getInstance()
+					.cancelDeviceLoginTransaction(result.data, baseUrl)
+					.catch((error) => {
+						console.error("Failed to cancel superseded LoginService transaction:", error)
+					})
+			}
+			throw new LoginServiceSupersededError()
+		}
 		if (result.httpStatus === 404) throw new LoginServiceNotFoundError()
 		if (!result.success || !result.data) {
 			throw new Error(`LoginService transaction creation failed: ${result.errorCode || result.httpStatus}`)
 		}
 
-		this.deviceLoginTransaction = result.data
-		await vscode.env.openExternal(vscode.Uri.parse(result.data.login_url))
-		const credentials = await this.pollDeviceLogin(result.data)
-		await CostrictAuthStorage.getInstance().saveDeviceCredentials(credentials)
-		this.deviceLoginTransaction = undefined
-		const tokens: CostrictAuthTokens = {
-			access_token: credentials.cs_user_cookie,
-			refresh_token: credentials.refresh_token,
-			state: credentials.device_session_id,
-			protocol: "login-service",
-			subject_id: credentials.subject_id,
-			device_session_id: credentials.device_session_id,
-			cookie_expires_at: credentials.cookie_expires_at,
-			refresh_expires_at: credentials.refresh_expires_at,
-			refresh_generation: credentials.refresh_generation,
+		const transaction = result.data
+		this.deviceLoginTransaction = { transaction, baseUrl }
+		try {
+			await vscode.env.openExternal(vscode.Uri.parse(transaction.login_url))
+			const credentials = await this.pollDeviceLogin(transaction, attemptId, abortController.signal)
+			if (!this.isDeviceLoginAttemptActive(attemptId)) {
+				throw new LoginServiceSupersededError()
+			}
+			this.activeDeviceBaseUrl = baseUrl
+			this.deviceSessionEpoch++
+			await CostrictAuthStorage.getInstance().saveDeviceCredentials(credentials, baseUrl)
+			const tokens: CostrictAuthTokens = {
+				access_token: credentials.cs_user_cookie,
+				refresh_token: credentials.refresh_token,
+				state: credentials.device_session_id,
+				protocol: "login-service",
+				subject_id: credentials.subject_id,
+				device_session_id: credentials.device_session_id,
+				cookie_expires_at: credentials.cookie_expires_at,
+				refresh_expires_at: credentials.refresh_expires_at,
+				refresh_generation: credentials.refresh_generation,
+				base_url: baseUrl,
+			}
+			await this.writeRuntimeAuthAfterLogin(tokens)
+			this.startDeviceTokenRefresh(tokens)
+			this.onLoginSuccess(tokens)
+			return { state: credentials.device_session_id, machineId: this.getMachineId() }
+		} finally {
+			if (this.deviceLoginTransaction?.transaction.transaction_id === transaction.transaction_id) {
+				this.deviceLoginTransaction = undefined
+			}
+			if (this.deviceLoginAbortController === abortController) {
+				this.deviceLoginAbortController = undefined
+			}
 		}
-		await this.writeRuntimeAuthAfterLogin(tokens)
-		this.startDeviceTokenRefresh(tokens)
-		this.onLoginSuccess(tokens)
-		return { state: credentials.device_session_id, machineId: this.getMachineId() }
 	}
 
-	private async pollDeviceLogin(transaction: DeviceLoginTransaction): Promise<DeviceLoginCredentials> {
+	private async pollDeviceLogin(
+		transaction: DeviceLoginTransaction,
+		attemptId: number,
+		signal: AbortSignal,
+	): Promise<DeviceLoginCredentials> {
 		const deadline = Date.parse(transaction.expires_at)
-		let intervalSeconds = transaction.poll_interval_seconds
-		while (Date.now() < deadline) {
+		let intervalSeconds = Math.max(
+			1,
+			Number.isFinite(transaction.poll_interval_seconds) ? transaction.poll_interval_seconds : 5,
+		)
+		let backoffAttempt = 0
+
+		const sleepClamped = async (delayMs: number): Promise<boolean> => {
+			const remainingMs = deadline - Date.now()
+			if (remainingMs <= 0) return false
+			const boundedMs = Math.min(Math.max(CostrictAuthService.MIN_WAIT_MS, delayMs), remainingMs)
+			await this.wait(boundedMs, signal)
+			return this.isDeviceLoginAttemptActive(attemptId)
+		}
+
+		while (Date.now() < deadline && this.isDeviceLoginAttemptActive(attemptId)) {
 			let result: Awaited<ReturnType<LoginServiceApi["claimDeviceLoginTransaction"]>>
 			try {
 				result = await LoginServiceApi.getInstance().claimDeviceLoginTransaction(transaction)
 			} catch (error) {
-				// A transient network failure does not invalidate the transaction.
+				if (!this.isDeviceLoginAttemptActive(attemptId)) {
+					throw new LoginServiceSupersededError()
+				}
+				// A transient network failure does not invalidate the transaction; back off before retrying.
 				console.error("LoginService result polling failed:", error)
-				await this.wait(Math.max(1, intervalSeconds) * 1000)
+				backoffAttempt++
+				const delayMs = this.computeBackoffDelayMs(intervalSeconds, backoffAttempt)
+				if (!(await sleepClamped(delayMs))) break
 				continue
+			}
+			if (!this.isDeviceLoginAttemptActive(attemptId)) {
+				throw new LoginServiceSupersededError()
 			}
 			if (result.httpStatus === 200 && result.success && result.data && "cs_user_cookie" in result.data) {
 				return result.data as DeviceLoginCredentials
 			}
 			if (result.httpStatus === 202) {
+				backoffAttempt = 0
 				const responseInterval =
 					result.data && "poll_interval_seconds" in result.data
 						? Number((result.data as { poll_interval_seconds?: number }).poll_interval_seconds)
 						: undefined
-				intervalSeconds =
-					result.retryAfter ??
-					(typeof responseInterval === "number" && Number.isFinite(responseInterval)
-						? responseInterval
-						: intervalSeconds)
-				await this.wait(Math.max(1, intervalSeconds) * 1000)
+				const nextInterval =
+					result.retryAfter && result.retryAfter > 0
+						? result.retryAfter
+						: typeof responseInterval === "number" &&
+							  Number.isFinite(responseInterval) &&
+							  responseInterval > 0
+							? responseInterval
+							: intervalSeconds
+				intervalSeconds = Math.max(1, nextInterval)
+				if (!(await sleepClamped(intervalSeconds * 1000))) break
 				continue
 			}
-			if (result.httpStatus === 429 && result.retryAfter) {
-				await this.wait(result.retryAfter * 1000)
-				continue
-			}
-			if (result.httpStatus === 503) {
-				await this.wait((result.retryAfter ?? intervalSeconds) * 1000)
+			if (result.httpStatus === 429 || result.httpStatus === 503) {
+				backoffAttempt++
+				const delayMs = this.computeBackoffDelayMs(intervalSeconds, backoffAttempt, result.retryAfter)
+				if (!(await sleepClamped(delayMs))) break
 				continue
 			}
 			throw new Error(`LoginService transaction failed: ${result.errorCode || result.httpStatus}`)
 		}
+		if (!this.isDeviceLoginAttemptActive(attemptId)) {
+			throw new LoginServiceSupersededError()
+		}
 		throw new Error("LoginService transaction expired")
 	}
 
-	private wait(ms: number): Promise<void> {
-		return new Promise((resolve) => setTimeout(resolve, ms))
+	private wait(ms: number, signal?: AbortSignal): Promise<void> {
+		if (signal?.aborted) {
+			return Promise.resolve()
+		}
+		return new Promise((resolve) => {
+			const onAbort = () => {
+				clearTimeout(timer)
+				resolve()
+			}
+			const timer = setTimeout(() => {
+				signal?.removeEventListener("abort", onAbort)
+				resolve()
+			}, ms)
+			signal?.addEventListener("abort", onAbort, { once: true })
+		})
 	}
 
 	private async startLegacyLogin(): Promise<CostrictLoginState> {
@@ -435,12 +592,36 @@ export class CostrictAuthService {
 		}
 	}
 
-	private startDeviceTokenRefresh(tokens: CostrictAuthTokens): void {
+	private startDeviceTokenRefresh(tokens: CostrictAuthTokens, retryAttempt = 0): void {
 		this.stopRefreshToken()
-		const expiresAt = tokens.cookie_expires_at ? Date.parse(tokens.cookie_expires_at) : 0
-		const delay = Math.max(3000, expiresAt - Date.now() - 60_000)
+		if (this.disposed) return
+		if (tokens.base_url?.trim()) {
+			this.activeDeviceBaseUrl = tokens.base_url.trim().replace(/\/+$/, "")
+		}
+		const sessionEpoch = this.deviceSessionEpoch
+		let delay: number
+		if (retryAttempt > 0) {
+			delay = Math.min(
+				CostrictAuthService.MAX_AUTO_REFRESH_RETRY_MS,
+				CostrictAuthService.BASE_AUTO_REFRESH_RETRY_MS * 2 ** (retryAttempt - 1),
+			)
+		} else {
+			const expiresAt = tokens.cookie_expires_at ? Date.parse(tokens.cookie_expires_at) : 0
+			delay = Math.max(3000, expiresAt - Date.now() - 60_000)
+		}
 		this.tokenRefreshInterval = setTimeout(() => {
+			if (this.disposed || sessionEpoch !== this.deviceSessionEpoch) return
 			void this.refreshDeviceToken(tokens).catch((error) => {
+				if (this.disposed || sessionEpoch !== this.deviceSessionEpoch) return
+				const parsedRefreshExpiry = tokens.refresh_expires_at
+					? Date.parse(tokens.refresh_expires_at)
+					: Number.NaN
+				const refreshTokenStillValid = !Number.isFinite(parsedRefreshExpiry) || Date.now() < parsedRefreshExpiry
+				if (error instanceof LoginServiceRetryableRefreshError && refreshTokenStillValid) {
+					console.error("Transient failure auto-refreshing LoginService token; scheduling retry:", error)
+					this.startDeviceTokenRefresh(tokens, retryAttempt + 1)
+					return
+				}
 				console.error("Failed to auto-refresh LoginService token:", error)
 				void vscode.window.showErrorMessage("Token refresh failed, please login again")
 			})
@@ -454,24 +635,86 @@ export class CostrictAuthService {
 	}
 
 	private async refreshDeviceToken(current: CostrictAuthTokens): Promise<CostrictAuthTokens> {
-		if (this.deviceRefreshPromise) return this.deviceRefreshPromise
-		this.deviceRefreshPromise = (async () => {
-			const refreshDeadline = current.cookie_expires_at
-				? Date.parse(current.cookie_expires_at)
-				: Date.now() + 60_000
-			let result = await LoginServiceApi.getInstance().refreshToken(current.refresh_token)
-			while (!result.success || !result.data) {
+		const rawBaseUrl =
+			current.base_url?.trim() ||
+			this.activeDeviceBaseUrl?.trim() ||
+			(await LoginServiceApi.getInstance().resolveBaseUrl())
+		const boundBaseUrl = rawBaseUrl.replace(/\/+$/, "")
+		const refreshKey = `${boundBaseUrl}|${current.device_session_id ?? ""}|${current.refresh_token}`
+		if (this.deviceRefreshInFlight?.key === refreshKey) {
+			return this.deviceRefreshInFlight.promise
+		}
+
+		const sessionEpoch = this.deviceSessionEpoch
+		const promise = (async () => {
+			const parsedRefreshExpiry = current.refresh_expires_at ? Date.parse(current.refresh_expires_at) : Number.NaN
+			const refreshDeadline = Number.isFinite(parsedRefreshExpiry) ? parsedRefreshExpiry : Date.now() + 60_000
+			if (Date.now() >= refreshDeadline) {
+				throw new Error("LoginService refresh token expired")
+			}
+
+			let next: Omit<DeviceLoginCredentials, "transaction_id" | "status"> | undefined
+			for (let attempt = 1; attempt <= CostrictAuthService.MAX_INLINE_REFRESH_ATTEMPTS; attempt++) {
+				if (this.disposed || sessionEpoch !== this.deviceSessionEpoch) {
+					throw new Error("LoginService session changed during token refresh")
+				}
+				let result: Awaited<ReturnType<LoginServiceApi["refreshToken"]>>
+				try {
+					result = await LoginServiceApi.getInstance().refreshToken(current.refresh_token, boundBaseUrl)
+				} catch (error) {
+					const isNetworkError =
+						error instanceof LoginServiceNetworkError ||
+						(error instanceof TypeError &&
+							/fetch failed|failed to fetch|network error/i.test(error.message))
+					if (!isNetworkError) throw error
+					if (attempt >= CostrictAuthService.MAX_INLINE_REFRESH_ATTEMPTS || Date.now() >= refreshDeadline) {
+						throw new LoginServiceRetryableRefreshError(
+							error instanceof Error ? error.message : String(error),
+						)
+					}
+					const remainingMs = refreshDeadline - Date.now()
+					if (remainingMs <= 0) {
+						throw new Error("LoginService refresh token expired")
+					}
+					const backoffMs = Math.min(this.computeBackoffDelayMs(5, attempt), remainingMs)
+					await this.wait(backoffMs)
+					continue
+				}
+
+				if (result.success && result.data) {
+					next = result.data
+					break
+				}
+
 				const retryable =
 					result.httpStatus === 503 ||
 					result.httpStatus === 429 ||
 					(result.httpStatus === 409 && result.errorCode === "refresh_in_progress")
-				if (!retryable || Date.now() >= refreshDeadline) {
+				if (!retryable) {
 					throw new Error(`LoginService refresh failed: ${result.errorCode || result.httpStatus}`)
 				}
-				await this.wait((result.retryAfter ?? 5) * 1000)
-				result = await LoginServiceApi.getInstance().refreshToken(current.refresh_token)
+				if (Date.now() >= refreshDeadline) {
+					throw new Error("LoginService refresh token expired")
+				}
+				if (attempt >= CostrictAuthService.MAX_INLINE_REFRESH_ATTEMPTS) {
+					throw new LoginServiceRetryableRefreshError(
+						`LoginService refresh transiently failed: ${result.errorCode || result.httpStatus}`,
+					)
+				}
+				const remainingMs = refreshDeadline - Date.now()
+				if (remainingMs <= 0) {
+					throw new Error("LoginService refresh token expired")
+				}
+				const backoffMs = Math.min(this.computeBackoffDelayMs(5, attempt, result.retryAfter), remainingMs)
+				await this.wait(backoffMs)
 			}
-			const next = result.data
+
+			if (!next) {
+				throw new LoginServiceRetryableRefreshError("LoginService refresh did not return credentials")
+			}
+			if (this.disposed || sessionEpoch !== this.deviceSessionEpoch) {
+				throw new Error("LoginService session changed during token refresh")
+			}
 			if (
 				!next.device_session_id ||
 				(current.device_session_id !== undefined && next.device_session_id !== current.device_session_id) ||
@@ -480,12 +723,18 @@ export class CostrictAuthService {
 			) {
 				throw new Error("LoginService refresh response belongs to an older session or generation")
 			}
+			const stored = await CostrictAuthStorage.getInstance().getTokens()
+			if (stored?.device_session_id && stored.device_session_id !== next.device_session_id) {
+				throw new Error("LoginService active session changed before saving refreshed credentials")
+			}
+
 			const credentials: DeviceLoginCredentials = {
 				...next,
 				transaction_id: "",
 				status: "DELIVERED",
 			}
-			await CostrictAuthStorage.getInstance().saveDeviceCredentials(credentials)
+			await CostrictAuthStorage.getInstance().saveDeviceCredentials(credentials, boundBaseUrl)
+			this.activeDeviceBaseUrl = boundBaseUrl
 			const updated: CostrictAuthTokens = {
 				...current,
 				device_session_id: next.device_session_id,
@@ -495,13 +744,17 @@ export class CostrictAuthService {
 				cookie_expires_at: next.cookie_expires_at,
 				refresh_expires_at: next.refresh_expires_at,
 				refresh_generation: next.refresh_generation,
+				base_url: boundBaseUrl,
 			}
 			this.startDeviceTokenRefresh(updated)
 			return updated
 		})().finally(() => {
-			this.deviceRefreshPromise = undefined
+			if (this.deviceRefreshInFlight?.key === refreshKey) {
+				this.deviceRefreshInFlight = undefined
+			}
 		})
-		return this.deviceRefreshPromise
+		this.deviceRefreshInFlight = { key: refreshKey, promise }
+		return promise
 	}
 
 	async getTokens() {
@@ -511,7 +764,14 @@ export class CostrictAuthService {
 		return await CostrictAuthStorage.getInstance().saveTokens(tokens)
 	}
 
-	/** The shared file takes precedence, even if the extension has newer tokens. */
+	/**
+	 * Resolve startup auth tokens.
+	 *
+	 * By design, ~/.costrict/share/auth.json always takes precedence over local
+	 * SecretStorage on startup — even when local storage holds a newer session or
+	 * after a local logout — so the extension stays aligned with the shared
+	 * cross-client credential file.
+	 */
 	async getStartupAuthTokens(): Promise<CostrictStartupAuthTokens | null> {
 		let file: (Partial<CostrictAuthTokens> & { base_url?: unknown }) | null = null
 		try {
@@ -629,15 +889,26 @@ export class CostrictAuthService {
 	 * Logout
 	 */
 	async logout(auto = false): Promise<void> {
+		// Invalidate any in-flight login polling or scheduled refresh immediately
+		this.deviceLoginAttemptId++
+		this.deviceSessionEpoch++
+		this.abortActiveDeviceLoginWait()
+		this.activeDeviceBaseUrl = undefined
 		// Stop all timers
 		this.stopStartLoginTokenPoll()
 		this.stopWaitLoginPolling()
 		this.stopRefreshToken()
-		if (this.deviceLoginTransaction) {
+		const pendingTransaction = this.deviceLoginTransaction
+		this.deviceLoginTransaction = undefined
+		if (pendingTransaction) {
 			try {
-				await LoginServiceApi.getInstance().cancelDeviceLoginTransaction(this.deviceLoginTransaction)
-			} finally {
-				this.deviceLoginTransaction = undefined
+				await LoginServiceApi.getInstance().cancelDeviceLoginTransaction(
+					pendingTransaction.transaction,
+					pendingTransaction.baseUrl,
+				)
+			} catch (error) {
+				// Best-effort remote cancellation: offline/network failures must not block local logout cleanup.
+				console.error("Failed to cancel LoginService transaction during logout:", error)
 			}
 		}
 
@@ -773,6 +1044,11 @@ export class CostrictAuthService {
 	 */
 	dispose(): void {
 		this.disposed = true
+		this.deviceLoginAttemptId++
+		this.deviceSessionEpoch++
+		this.abortActiveDeviceLoginWait()
+		this.deviceLoginTransaction = undefined
+		this.activeDeviceBaseUrl = undefined
 		this.stopStartLoginTokenPoll()
 		this.stopWaitLoginPolling()
 		this.stopRefreshToken()

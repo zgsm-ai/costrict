@@ -80,8 +80,8 @@ export class CostrictAuthStorage {
 		sendCostrictTokens(tokens)
 	}
 
-	/** Save a LoginService credential set atomically in the secret-backed provider state. */
-	async saveDeviceCredentials(credentials: DeviceLoginCredentials): Promise<void> {
+	/** Save a LoginService credential set in the secret-backed provider state. */
+	async saveDeviceCredentials(credentials: DeviceLoginCredentials, baseUrl?: string): Promise<void> {
 		await this.saveTokens({
 			access_token: credentials.cs_user_cookie,
 			refresh_token: credentials.refresh_token,
@@ -92,6 +92,7 @@ export class CostrictAuthStorage {
 			cookie_expires_at: credentials.cookie_expires_at,
 			refresh_expires_at: credentials.refresh_expires_at,
 			refresh_generation: credentials.refresh_generation,
+			...(baseUrl ? { base_url: baseUrl } : {}),
 		})
 	}
 

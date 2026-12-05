@@ -31,6 +31,13 @@ export const readCostrictAccessToken = () => {
 	return JSON.parse(fs.readFileSync(tokenFilePath, "utf8"))
 }
 
+/**
+ * Persist shared runtime auth credentials to ~/.costrict/share/auth.json.
+ *
+ * By design, LoginService sessions write the new protocol fields directly to
+ * auth.json; legacy CLI/desktop clients that still refresh via old OIDC are
+ * intentionally out of scope for backward-compatible refresh interop.
+ */
 export const writeCostrictRuntimeAuth = async (tokens: CostrictAuthTokens) => {
 	const homeDir = os.homedir()
 
@@ -45,8 +52,10 @@ export const writeCostrictRuntimeAuth = async (tokens: CostrictAuthTokens) => {
 
 	const tokenFilePath = path.join(tokenDir, "auth.json")
 	const jwt = jwtDecode(tokens.access_token) as any
-	const { costrictBaseUrl } = await CostrictAuthApi.getInstance().getApiConfiguration()
-	const baseUrl = costrictBaseUrl || CostrictAuthConfig.getInstance().getDefaultApiBaseUrl()
+	const baseUrl =
+		tokens.base_url?.trim().replace(/\/+$/, "") ||
+		(await CostrictAuthApi.getInstance().getApiConfiguration()).costrictBaseUrl?.trim().replace(/\/+$/, "") ||
+		CostrictAuthConfig.getInstance().getDefaultApiBaseUrl()
 
 	const config = {
 		id: jwt.id,

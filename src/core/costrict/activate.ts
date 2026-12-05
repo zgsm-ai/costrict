@@ -102,9 +102,25 @@ export async function activate(
 	const costrictAuthService = CostrictAuthService.getInstance()
 	context.subscriptions.push(costrictAuthService)
 	context.subscriptions.push(
-		onCostrictTokensUpdate((tokens: CostrictAuthTokens) => {
-			costrictAuthService.saveTokens(tokens)
-			provider.log("Auth tokens refreshed from another window")
+		onCostrictTokensUpdate(async (tokens: CostrictAuthTokens) => {
+			try {
+				if (tokens.base_url) {
+					const currentBaseUrl = await costrictAuthService.getActiveBaseUrl()
+					if (currentBaseUrl.replace(/\/+$/, "") !== tokens.base_url.replace(/\/+$/, "")) {
+						provider.log(
+							`Ignored auth tokens from another window for different deployment (${tokens.base_url} !== ${currentBaseUrl})`,
+						)
+						return
+					}
+				}
+				await costrictAuthService.saveTokens(tokens)
+				costrictAuthService.startAutomaticRefresh(tokens)
+				provider.log("Auth tokens refreshed from another window")
+			} catch (error) {
+				provider.log(
+					`Failed to apply auth tokens from another window: ${error instanceof Error ? error.message : String(error)}`,
+				)
+			}
 		}),
 		onCostrictLogout((sessionId: string) => {
 			if (generateNewSessionClientId() === sessionId) return
@@ -130,8 +146,8 @@ export async function activate(
 			const { tokens, source, baseUrl } = startupAuth
 			provider.log(`Login status detected at plugin startup: valid (${tokens.state})`)
 
+			let effectiveBaseUrl = baseUrl
 			if (source === "file") {
-				await costrictAuthService.saveTokens(tokens)
 				if (baseUrl) {
 					const profile = provider.getValue("currentApiConfigName")
 					if (profile) {
@@ -142,11 +158,20 @@ export async function activate(
 					}
 					await provider.setValue("costrictBaseUrl", baseUrl)
 					await provider.postStateToWebview()
+					// By design, model cache is not cleared automatically when restoring
+					// costrictBaseUrl from auth.json; users refresh the model list manually.
 				}
+				effectiveBaseUrl =
+					effectiveBaseUrl || (await costrictAuthService.getActiveBaseUrl().catch(() => undefined))
+				const tokensToSave = effectiveBaseUrl ? { ...tokens, base_url: effectiveBaseUrl } : tokens
+				await costrictAuthService.saveTokens(tokensToSave)
 				provider.log("Restored login credentials from auth.json")
+			} else {
+				effectiveBaseUrl = await costrictAuthService.getActiveBaseUrl().catch(() => undefined)
 			}
 
-			costrictAuthService.startAutomaticRefresh(tokens)
+			const tokensForRefresh = effectiveBaseUrl ? { ...tokens, base_url: effectiveBaseUrl } : tokens
+			costrictAuthService.startAutomaticRefresh(tokensForRefresh)
 			costrictAuthService.updateUserInfo(tokens.access_token)
 		} else {
 			loginTip = () => {

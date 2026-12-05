@@ -41,6 +41,25 @@ type LoginEnvelope<T> = {
 	error?: { code?: string }
 }
 
+function normalizeBaseUrl(baseUrl: string): string {
+	return baseUrl.trim().replace(/\/+$/, "")
+}
+
+export function parseRetryAfterSeconds(headerValue: string | null, nowMs = Date.now()): number | undefined {
+	if (!headerValue) return undefined
+	const trimmed = headerValue.trim()
+	if (!trimmed) return undefined
+	if (/^\d+$/.test(trimmed)) {
+		const seconds = Number.parseInt(trimmed, 10)
+		return Number.isFinite(seconds) ? seconds : undefined
+	}
+	const parsedDate = Date.parse(trimmed)
+	if (!Number.isNaN(parsedDate)) {
+		return Math.max(0, Math.ceil((parsedDate - nowMs) / 1000))
+	}
+	return undefined
+}
+
 export class LoginServiceApi {
 	private static provider?: ClineProvider
 	private static instance?: LoginServiceApi
@@ -53,14 +72,28 @@ export class LoginServiceApi {
 		return (LoginServiceApi.instance ??= new LoginServiceApi())
 	}
 
-	private async getBaseUrl(): Promise<string> {
+	/**
+	 * Resets the singleton and provider for testing purposes.
+	 * @internal
+	 */
+	public static _resetForTesting(): void {
+		LoginServiceApi.instance = undefined
+		LoginServiceApi.provider = undefined
+	}
+
+	/**
+	 * Resolve the active deployment base URL from provider state.
+	 * Throws if provider state cannot be read so callers never silently fall back
+	 * to the public default deployment when sending deployment-bound secrets.
+	 */
+	async resolveBaseUrl(): Promise<string> {
 		let config: ProviderSettings | undefined
-		try {
-			config = await LoginServiceApi.provider?.getState().then((state) => state.apiConfiguration)
-		} catch {
-			// Use the configured default when provider state is unavailable during startup.
+		if (LoginServiceApi.provider) {
+			const state = await LoginServiceApi.provider.getState()
+			config = state.apiConfiguration
 		}
-		return config?.costrictBaseUrl?.trim() || CostrictAuthConfig.getInstance().getDefaultApiBaseUrl()
+		const configured = config?.costrictBaseUrl?.trim()
+		return normalizeBaseUrl(configured || CostrictAuthConfig.getInstance().getDefaultApiBaseUrl())
 	}
 
 	private async request<T>(url: string, init: RequestInit): Promise<LoginServiceResult<T>> {
@@ -87,25 +120,27 @@ export class LoginServiceApi {
 		} catch {
 			// Gateways may return a non-JSON error body.
 		}
-		const retryAfterHeader = response.headers.get("retry-after")
-		const retryAfter = retryAfterHeader ? Number.parseInt(retryAfterHeader, 10) : undefined
+		const retryAfter = parseRetryAfterSeconds(response.headers.get("retry-after"))
 		return {
 			httpStatus: response.status,
 			success: response.ok && body.success !== false,
 			data: body.data,
 			errorCode: body.error?.code,
-			retryAfter: Number.isFinite(retryAfter) ? retryAfter : undefined,
+			retryAfter,
 		}
 	}
 
-	async createDeviceLoginTransaction(device: {
-		name: string
-		platform: string
-		client_version: string
-	}): Promise<LoginServiceResult<DeviceLoginTransaction>> {
-		const baseUrl = await this.getBaseUrl()
+	async createDeviceLoginTransaction(
+		device: {
+			name: string
+			platform: string
+			client_version: string
+		},
+		baseUrl?: string,
+	): Promise<LoginServiceResult<DeviceLoginTransaction>> {
+		const targetBaseUrl = baseUrl?.trim() ? normalizeBaseUrl(baseUrl) : await this.resolveBaseUrl()
 		return this.request<DeviceLoginTransaction>(
-			joinUrl(baseUrl, ["/login-service/api/v1/device/login/transactions"]),
+			joinUrl(targetBaseUrl, ["/login-service/api/v1/device/login/transactions"]),
 			{ method: "POST", body: JSON.stringify({ mode: "browser", device }) },
 		)
 	}
@@ -120,10 +155,16 @@ export class LoginServiceApi {
 		})
 	}
 
-	async cancelDeviceLoginTransaction(transaction: Pick<DeviceLoginTransaction, "transaction_id" | "claim_secret">) {
-		const baseUrl = await this.getBaseUrl()
+	async cancelDeviceLoginTransaction(
+		transaction: Pick<DeviceLoginTransaction, "transaction_id" | "claim_secret">,
+		baseUrl: string,
+	) {
+		const targetBaseUrl = normalizeBaseUrl(baseUrl)
+		if (!targetBaseUrl) {
+			throw new Error("Cannot cancel LoginService transaction without a bound base URL")
+		}
 		return this.request<{ transaction_id: string; status: "CANCELLED" }>(
-			joinUrl(baseUrl, ["/login-service/api/v1/device/login/transactions", transaction.transaction_id]),
+			joinUrl(targetBaseUrl, ["/login-service/api/v1/device/login/transactions", transaction.transaction_id]),
 			{
 				method: "DELETE",
 				headers: { Authorization: `Bearer ${transaction.claim_secret}` },
@@ -133,9 +174,13 @@ export class LoginServiceApi {
 
 	async refreshToken(
 		refreshToken: string,
+		baseUrl: string,
 	): Promise<LoginServiceResult<Omit<DeviceLoginCredentials, "transaction_id" | "status">>> {
-		const baseUrl = await this.getBaseUrl()
-		return this.request(joinUrl(baseUrl, ["/login-service/api/v1/token/refresh"]), {
+		const targetBaseUrl = normalizeBaseUrl(baseUrl)
+		if (!targetBaseUrl) {
+			throw new Error("Cannot refresh LoginService token without a bound base URL")
+		}
+		return this.request(joinUrl(targetBaseUrl, ["/login-service/api/v1/token/refresh"]), {
 			method: "POST",
 			body: "{}",
 			// The LoginService RT is an opaque secret and must be sent as Bearer.

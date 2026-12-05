@@ -35,6 +35,8 @@ export interface CostrictAuthTokens {
 	cookie_expires_at?: string
 	refresh_expires_at?: string
 	refresh_generation?: number
+	/** Normalized deployment base URL bound to this credential set (used for refresh and IPC). */
+	base_url?: string
 }
 
 export interface DeviceLoginTransaction {
