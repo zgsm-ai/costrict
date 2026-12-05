@@ -16,7 +16,13 @@ import {
 	printLogo,
 	loadLocalLanguageExtensions,
 } from "./base/common"
-import { CostrictAuthApi, CostrictAuthCommands, CostrictAuthService, CostrictAuthStorage } from "./auth"
+import {
+	CostrictAuthApi,
+	CostrictAuthCommands,
+	CostrictAuthService,
+	CostrictAuthStorage,
+	LoginServiceApi,
+} from "./auth"
 import { initCodeReview, disposeGitCommitListener } from "./code-review"
 import { initTelemetry } from "./telemetry"
 import { initErrorCodeManager } from "./error-code"
@@ -32,14 +38,14 @@ import {
 	startIPCServer,
 	stopIPCServer,
 } from "./auth/ipc"
-import { generateNewSessionClientId, getClientId } from "../../utils/getClientId"
-import { writeCostrictRuntimeAuth } from "./runtime-config"
+import { generateNewSessionClientId } from "../../utils/getClientId"
 import { getPanel } from "../../activate/registerCommands"
 import { t } from "../../i18n"
 import prettyBytes from "pretty-bytes"
 import { isCliPatform, isJetbrainsPlatform } from "../../utils/platform"
 import { updateDefaultDebug } from "../../utils/getDebugState"
 import { COSTRICT_DEFAULT_HEADERS } from "../../shared/headers"
+import type { CostrictAuthTokens } from "./auth/types"
 
 const HISTORY_WARN_SIZE = 1000 * 1000 * 1000 * 3
 
@@ -66,24 +72,13 @@ async function initialize(provider: ClineProvider, logger: ILogger) {
 	// void logger
 	CostrictAuthStorage.setProvider(provider)
 	CostrictAuthApi.setProvider(provider)
+	LoginServiceApi.setProvider(provider)
 	CostrictAuthService.setProvider(provider)
 	CostrictAuthCommands.setProvider(provider)
 
 	printLogo()
 	initLangSetting()
 	loadLocalLanguageExtensions()
-}
-
-/**
- * Publish the login tokens to ~/.costrict/share/auth.json so external tools
- * (e.g. the csc CLI) that share the credential file stay logged in.
- */
-const publishRuntimeAuth = (tokens: { access_token: string; refresh_token: string }, provider: ClineProvider) => {
-	void writeCostrictRuntimeAuth(tokens.access_token, tokens.refresh_token).catch((error) => {
-		provider.log(
-			`Failed to write runtime auth on startup: ${error instanceof Error ? error.message : String(error)}`,
-		)
-	})
 }
 
 /**
@@ -107,9 +102,25 @@ export async function activate(
 	const costrictAuthService = CostrictAuthService.getInstance()
 	context.subscriptions.push(costrictAuthService)
 	context.subscriptions.push(
-		onCostrictTokensUpdate((tokens: { state: string; access_token: string; refresh_token: string }) => {
-			costrictAuthService.saveTokens(tokens)
-			provider.log("Auth tokens refreshed from another window")
+		onCostrictTokensUpdate(async (tokens: CostrictAuthTokens) => {
+			try {
+				if (tokens.base_url) {
+					const currentBaseUrl = await costrictAuthService.getActiveBaseUrl()
+					if (currentBaseUrl.replace(/\/+$/, "") !== tokens.base_url.replace(/\/+$/, "")) {
+						provider.log(
+							`Ignored auth tokens from another window for different deployment (${tokens.base_url} !== ${currentBaseUrl})`,
+						)
+						return
+					}
+				}
+				await costrictAuthService.saveTokens(tokens)
+				costrictAuthService.startAutomaticRefresh(tokens)
+				provider.log("Auth tokens refreshed from another window")
+			} catch (error) {
+				provider.log(
+					`Failed to apply auth tokens from another window: ${error instanceof Error ? error.message : String(error)}`,
+				)
+			}
 		}),
 		onCostrictLogout((sessionId: string) => {
 			if (generateNewSessionClientId() === sessionId) return
@@ -132,17 +143,35 @@ export async function activate(
 		const startupAuth = await costrictAuthService.getStartupAuthTokens()
 
 		if (startupAuth) {
-			const { tokens, source } = startupAuth
+			const { tokens, source, baseUrl } = startupAuth
 			provider.log(`Login status detected at plugin startup: valid (${tokens.state})`)
 
+			let effectiveBaseUrl = baseUrl
 			if (source === "file") {
-				provider.log("Startup reconciliation: adopted fresher tokens from auth.json")
-				await costrictAuthService.saveTokens(tokens)
+				if (baseUrl) {
+					const profile = provider.getValue("currentApiConfigName")
+					if (profile) {
+						await provider.providerSettingsManager.saveMergeConfig(
+							{ costrictBaseUrl: baseUrl },
+							(name) => name === profile,
+						)
+					}
+					await provider.setValue("costrictBaseUrl", baseUrl)
+					await provider.postStateToWebview()
+					// By design, model cache is not cleared automatically when restoring
+					// costrictBaseUrl from auth.json; users refresh the model list manually.
+				}
+				effectiveBaseUrl =
+					effectiveBaseUrl || (await costrictAuthService.getActiveBaseUrl().catch(() => undefined))
+				const tokensToSave = effectiveBaseUrl ? { ...tokens, base_url: effectiveBaseUrl } : tokens
+				await costrictAuthService.saveTokens(tokensToSave)
+				provider.log("Restored login credentials from auth.json")
 			} else {
-				publishRuntimeAuth(tokens, provider)
+				effectiveBaseUrl = await costrictAuthService.getActiveBaseUrl().catch(() => undefined)
 			}
 
-			costrictAuthService.startTokenRefresh(tokens.refresh_token, getClientId(), tokens.state)
+			const tokensForRefresh = effectiveBaseUrl ? { ...tokens, base_url: effectiveBaseUrl } : tokens
+			costrictAuthService.startAutomaticRefresh(tokensForRefresh)
 			costrictAuthService.updateUserInfo(tokens.access_token)
 		} else {
 			loginTip = () => {

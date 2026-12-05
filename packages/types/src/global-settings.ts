@@ -284,6 +284,11 @@ export const SECRET_STATE_KEYS = [
 	"costrictAccessToken",
 	"costrictRefreshToken",
 	"costrictState",
+	"costrictAuthProtocol",
+	"costrictDeviceSessionId",
+	"costrictSubjectId",
+	"costrictCookieExpiresAt",
+	"costrictRefreshExpiresAt",
 	// costrict
 	"apiKey",
 	"openRouterApiKey",

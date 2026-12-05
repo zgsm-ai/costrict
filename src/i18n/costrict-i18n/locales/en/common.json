@@ -14,6 +14,7 @@
 			"copy_success": "Copy success"
 		},
 		"error": {
+			"login_service_unavailable": "Unable to connect to server: {{server}}. Unable to log in.",
 			"failed_to_get_login_info": "Failed to get login information. Please log in again to use the completion service.",
 			"login_failed": "Login failed, please log in again.",
 			"login_expired": "Login has expired, please log in again.",
